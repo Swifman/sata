@@ -9,6 +9,8 @@ using the LandSandBoat positioning rules:
 - **Trick Attack:** a living party member must be closer to the mob than you and
   within about 11 degrees of the line from the mob to you.
 
+![sata in game](screenshot.png)
+
 Read-only: it only reads positions from client memory and draws on screen. It sends nothing to the server.
 
 ## Install
