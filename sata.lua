@@ -24,11 +24,17 @@
       /sata when         toggle: show only near SA/TA ready (default) or all the time
       /sata lead <sec>   how many seconds before SA/TA is ready to start showing (default 8)
       /sata style        toggle clean (default) or full drawing
+      /sata ring         toggle the target ring (shown on every mob you target, any job)
+      /sata ringsize <x> ring size multiplier (default 1.0)
+      /sata thick <px>   ring line thickness (default 4)
+      /sata cam [auto|begin|present]  where the camera is read from (calibration)
+      /sata dot          toggle a calibration dot at your feet
+      Target ring ideas (rear arc, TP/cast pulse, model-size ring) borrowed from FarplaneUI.
 ]]
 
 addon.name    = 'sata'
 addon.author  = 'Swif'
-addon.version = '1.2'
+addon.version = '1.3'
 addon.desc    = 'Sneak Attack / Trick Attack lineup radar (read-only)'
 
 require('common')
@@ -49,6 +55,11 @@ local defaults = T{
     onlyReady = true,
     lead    = 8,
     clean   = true,
+    ring    = true,
+    ringScale = 1.0,
+    thick   = 4,
+    cam     = 'auto',
+    dot     = false,
 }
 local cfg = settings.load(defaults)
 
@@ -81,7 +92,7 @@ end
 -- helpers ---------------------------------------------------------------
 -- world angle from A to B in the server's convention (radians, clockwise from east)
 local function worldAngle(ax, ay, bx, by)
-    return -math.atan2(by - ay, bx - ax)
+    return -(math.atan2 or math.atan)(by - ay, bx - ax)
 end
 
 local function wrap(a)   -- to (-pi, pi]
@@ -339,14 +350,32 @@ end
 
 
 -- world overlay: lines on the ground starting at the targeted mob ----------
-local function getCamera()
+local MKEYS = { '_11','_12','_13','_14','_21','_22','_23','_24','_31','_32','_33','_34','_41','_42','_43','_44' }
+local camCache = { begin = nil }
+local function readCam()
     local dev = d3d8.get_device()
     if dev == nil then return nil end
-    local r1, view = dev:GetTransform(2)
-    local r2, proj = dev:GetTransform(3)
-    local r3, vp   = dev:GetViewport()
+    local _, view = dev:GetTransform(2)
+    local _, proj = dev:GetTransform(3)
+    local _, vp   = dev:GetViewport()
     if view == nil or proj == nil or vp == nil then return nil end
-    return { v = view, p = proj, vp = vp }
+    -- a 3D perspective camera has _34 = 1 and _44 = 0; the menus use a flat (orthographic) one
+    if math.abs(proj._34) < 0.5 or math.abs(proj._44) > 0.01 then return nil end
+    local c = { v = {}, p = {}, vp = { X = vp.X, Y = vp.Y, Width = vp.Width, Height = vp.Height } }
+    for _, k in ipairs(MKEYS) do c.v[k] = view[k]; c.p[k] = proj[k] end
+    return c
+end
+-- the 3D scene's camera, grabbed when the game starts drawing the scene (the end of the frame
+-- may already hold the menus' camera, which put the old ground lines in the wrong place)
+ashita.events.register('d3d_beginscene', 'sata_beginscene', function(isRenderingBackBuffer)
+    if isRenderingBackBuffer == false then return end
+    local ok, c = pcall(readCam)
+    if ok and c then camCache.begin = c end
+end)
+local function getCamera()
+    if cfg.cam == 'begin' then return camCache.begin end
+    if cfg.cam == 'present' then return readCam() end
+    return camCache.begin or readCam()
 end
 
 -- game x / north / height  ->  screen x, y   (nil when behind the camera)
@@ -401,9 +430,7 @@ local function worldCircle(fg, cam, r, gx, gy, radius, color)
     end
 end
 
-local function drawWorld(r)
-    local cam = getCamera()
-    if cam == nil then return end
+local function drawWorld(r, cam)
     local fg = imgui.GetForegroundDrawList()
     local len = 6
     local saEdge = SA_LIMIT / UNIT
@@ -412,9 +439,11 @@ local function drawWorld(r)
     local saOK  = r.saOK or hide
     local ready = saOK and r.partner ~= nil
 
-    -- mob facing: always, short
-    local fx, fy = groundPoint(r, 0, 2)
-    worldLine(fg, cam, r, mx, my, fx, fy, C.mob, 2)
+    -- mob facing (the target ring's arrow shows it when the ring is on)
+    if not cfg.ring then
+        local fx, fy = groundPoint(r, 0, 2)
+        worldLine(fg, cam, r, mx, my, fx, fy, C.mob, 2)
+    end
 
     if cfg.clean then
         -- Sneak Attack zone as two thin edge lines, only while you are outside it
@@ -469,20 +498,135 @@ local function drawWorld(r)
     end
 end
 
+
+-- target ring (FarplaneUI-style): glow ring, facing arrow, rear arc, TP/cast pulse ---------
+local pulse = { actor = 0, start = -100, kind = 0, label = '' }
+local PULSE_DUR = 3.0
+local function now() return os.clock() end
+
+ashita.events.register('packet_in', 'sata_packet_in', function(e)
+    if e.id ~= 0x028 then return end
+    local ok, actor, cat = pcall(function()
+        return ashita.bits.unpack_be(e.data_raw or e.data_modified_raw, 40, 32), ashita.bits.unpack_be(e.data_raw or e.data_modified_raw, 82, 4)
+    end)
+    if not ok then return end
+    if cat == 7 or cat == 8 then            -- readies a TP move / starts casting
+        pulse.actor, pulse.start, pulse.kind, pulse.label = actor, now(), (cat == 7) and 1 or 2, ''
+    elseif (cat == 11 or cat == 4) and pulse.actor == actor then
+        pulse.start = -100                   -- the move or spell went off
+    end
+end)
+
+ashita.events.register('text_in', 'sata_text_in', function(e)
+    if now() - pulse.start > 1.5 then return end
+    local msg = (e.message_modified or e.message or ''):gsub('[\30\31].', '')
+    local what = msg:match(' readies (.-)%.') or msg:match(' starts casting (.-)%.')
+    if what then pulse.label = what end
+end)
+
+local function polyLine(fg, pts, color, w)
+    for i = 2, #pts do
+        local a, b = pts[i - 1], pts[i]
+        if a and b and a ~= false and b ~= false then fg:AddLine(a, b, color, w) end
+    end
+end
+
+-- screen points along an arc on the ground around the mob, angles relative to its facing
+local function arcPoints(cam, r, rad, a0, a1, steps)
+    local pts = {}
+    for s = 0, steps do
+        local gx, gy = groundPoint(r, a0 + (a1 - a0) * s / steps, rad)
+        local x, y = project(cam, gx, gy, r.mob.z)
+        pts[#pts + 1] = x and { x, y } or false
+    end
+    return pts
+end
+
+local function glowArc(fg, cam, r, rad, a0, a1, rgb, alpha, w)
+    local steps = math.max(8, math.floor(math.abs(a1 - a0) / 0.06))
+    local pts = arcPoints(cam, r, rad, a0, a1, steps)
+    polyLine(fg, pts, col(rgb[1], rgb[2], rgb[3], 0.12 * alpha), w * 3.2)
+    polyLine(fg, pts, col(rgb[1], rgb[2], rgb[3], 0.28 * alpha), w * 1.9)
+    polyLine(fg, pts, col(rgb[1], rgb[2], rgb[3], 0.95 * alpha), w)
+end
+
+local function drawRing(r, cam)
+    local fg  = imgui.GetForegroundDrawList()
+    local ent = AshitaCore:GetMemoryManager():GetEntity()
+    local ms  = ent:GetModelSize(r.mob.idx) or 0
+    local rad = (ms > 0) and ms * 0.5 * cfg.ringScale or 1.0 * cfg.ringScale
+    rad = math.max(0.6, math.min(8, rad))
+    local w = cfg.thick
+
+    local base = { 1.0, 0.86, 0.55 }                -- warm ivory
+    local age = now() - pulse.start
+    local sid = ent:GetServerId(r.mob.idx)
+    local pulsing = age >= 0 and age < PULSE_DUR and pulse.actor == sid
+    if pulsing then base = (pulse.kind == 1) and { 1.0, 0.36, 0.21 } or { 0.66, 0.49, 1.0 } end
+
+    -- main ring with a small gap at the front, and an arrow in the gap
+    local notch = 0.14
+    glowArc(fg, cam, r, rad, notch, 2 * math.pi - notch, base, 1.0, w)
+    local tgx, tgy = groundPoint(r, 0, rad * 1.30)
+    local tip = { project(cam, tgx, tgy, r.mob.z) }
+    local b1x, b1y = groundPoint(r, 0.20, rad * 0.98)
+    local b2x, b2y = groundPoint(r, -0.20, rad * 0.98)
+    local p1 = { project(cam, b1x, b1y, r.mob.z) }
+    local p2 = { project(cam, b2x, b2y, r.mob.z) }
+    if tip[1] and p1[1] and p2[1] then
+        fg:AddTriangleFilled({ tip[1], tip[2] }, { p1[1], p1[2] }, { p2[1], p2[2] }, col(base[1], base[2], base[3], 0.95))
+    end
+
+    -- rear arc: the Sneak Attack zone (45 degrees either side of straight behind)
+    local dx, dy = r.me.x - r.mob.x, r.me.y - r.mob.y
+    local flat = math.sqrt(dx * dx + dy * dy)
+    local rearIn = r.saOK and flat < rad + 3.0
+    local saEdge = SA_LIMIT / UNIT
+    local green = { 0.30, 1.0, 0.45 }
+    glowArc(fg, cam, r, rad * 0.88, saEdge, 2 * math.pi - saEdge, green, rearIn and 1.0 or 0.45, rearIn and w * 1.4 or w * 0.8)
+
+    -- TP move / cast: two waves growing out of the ring, and the move's name above it
+    if pulsing then
+        for k = 0, 1 do
+            local ph = (age * 1.2 + k * 0.5) % 1.0
+            local pts = arcPoints(cam, r, rad * (1 + ph * 0.35), 0, 2 * math.pi, 48)
+            polyLine(fg, pts, col(base[1], base[2], base[3], (1 - ph) * 0.7), w * 0.8)
+        end
+        local tx, ty = project(cam, r.mob.x, r.mob.y, r.mob.z)
+        if tx then
+            local label = (pulse.label ~= '' and pulse.label) or ((pulse.kind == 1) and 'TP move!' or 'Casting!')
+            fg:AddText({ tx - #label * 3.5 + 1, ty - 90 + 1 }, col(0, 0, 0, 0.9), label)
+            fg:AddText({ tx - #label * 3.5, ty - 90 }, col(base[1], base[2], base[3], 1), label)
+        end
+    end
+
+    if cfg.dot then
+        local px, py = project(cam, r.me.x, r.me.y, r.me.z)
+        if px then fg:AddCircleFilled({ px, py }, 6, col(0.2, 0.8, 1, 1), 12) end
+    end
+end
+
 -- events ------------------------------------------------------------------
 local colorsReady = false
 ashita.events.register('d3d_present', 'sata_present', function()
-    if not shouldShow() then return end
+    if not cfg.visible then return end
     local ok, r = pcall(evaluate)
     if not ok then
         if debugOnce then print('[sata] error: ' .. tostring(r)); debugOnce = false end
         return
     end
     if r == nil then return end
-    if not inWindow() then return end
     if not colorsReady then initColors(); colorsReady = true end
-    if cfg.world then
-        local okw, err = pcall(drawWorld, r)
+    local cam = cfg.world and getCamera() or nil
+    -- the target ring shows on every mob you target, on any job
+    if cam and cfg.ring then
+        local okr, err = pcall(drawRing, r, cam)
+        if not okr and debugOnce then print('[sata] ring error: ' .. tostring(err)) end
+    end
+    -- the SATA guide only on THF (or /sata always), near Sneak Attack / Trick Attack ready
+    if not shouldShow() or not inWindow() then return end
+    if cam then
+        local okw, err = pcall(drawWorld, r, cam)
         if not okw and debugOnce then print('[sata] world error: ' .. tostring(err)) end
     end
     if cfg.radar then draw(r) end
@@ -526,11 +670,29 @@ ashita.events.register('command', 'sata_command', function(e)
     elseif sub == 'style' then
         cfg.clean = not cfg.clean
         print('[sata] style: ' .. (cfg.clean and 'clean' or 'full'))
+    elseif sub == 'ring' then
+        cfg.ring = not cfg.ring
+        print('[sata] target ring: ' .. tostring(cfg.ring))
+    elseif sub == 'ringsize' and tonumber(args[3]) then
+        cfg.ringScale = math.max(0.3, math.min(4, tonumber(args[3])))
+        print('[sata] ring size x' .. cfg.ringScale)
+    elseif sub == 'thick' and tonumber(args[3]) then
+        cfg.thick = math.max(1, math.min(12, tonumber(args[3])))
+        print('[sata] ring thickness ' .. cfg.thick .. ' px')
+    elseif sub == 'cam' then
+        local m = (args[3] or ''):lower()
+        if m == 'auto' or m == 'begin' or m == 'present' then cfg.cam = m end
+        local b, p = camCache.begin ~= nil, readCam() ~= nil
+        print(string.format('[sata] camera: %s (scene-start camera %s, end-of-frame camera %s)', cfg.cam,
+            b and 'found' or 'missing', p and 'found' or 'missing'))
+    elseif sub == 'dot' then
+        cfg.dot = not cfg.dot
+        print('[sata] calibration dot: ' .. tostring(cfg.dot) .. ' (it should sit at your feet)')
     elseif sub == 'debug' then
         debugOnce = true
         print('[sata] printing one frame of angles (needs a mob targeted)')
     else
-        print('[sata] /sata | world | radar | always | range <yalms> | size <px> | lock | flipz | when | lead <s> | style | debug')
+        print('[sata] /sata | world | radar | always | range <yalms> | size <px> | lock | flipz | when | lead <s> | style | ring | ringsize <x> | thick <px> | cam [auto|begin|present] | dot | debug')
     end
     settings.save()
 end)
